@@ -35,11 +35,16 @@ WEIGHTS_SHA256 = "c9cb4a671d79604111231f8dbfc7c590e06f1197453b7a6854ac6661a642f5
 THREE = {"A": "ALA", "E": "GLU", "L": "LEU", "K": "LYS", "G": "GLY", "S": "SER", "V": "VAL", "D": "ASP", "T": "THR", "I": "ILE"}
 
 
-def write_pdb(path: Path, chains: dict, hetero_mse_in: str | None = None) -> Path:
-    """A synthetic complex: each chain a helix of CA/N/C/O atoms (enough for ProteinMPNN's featuriser). chains: {id: sequence}."""
+def write_pdb(path: Path, chains: dict, hetero_mse_in: str | None = None, numbering: dict | None = None, hetero: dict | None = None) -> Path:
+    """A synthetic complex: each chain a helix of CA/N/C/O atoms (enough for ProteinMPNN's featuriser). chains: {id: sequence}.
+
+    numbering: {id: [one residue label per residue]}, a label being a number or a number plus an insertion code ("12A", "-3");
+    the default is 1, 2, 3 ... per chain. hetero: {id: {residue index: residue name}} writes those residues as HETATM records."""
     lines, serial = [], 1
     for chain_index, (cid, seq) in enumerate(chains.items()):
         for i, aa in enumerate(seq):
+            label = str((numbering or {}).get(cid, range(1, len(seq) + 1))[i])
+            resseq = f"{int(label[:-1]):4d}{label[-1]}" if label[-1].isalpha() else f"{int(label):4d} "
             angle = math.radians(100 * i)
             ca = (2.3 * math.cos(angle) + 12.0 * chain_index, 2.3 * math.sin(angle), 1.5 * i)
             atoms = {
@@ -48,11 +53,12 @@ def write_pdb(path: Path, chains: dict, hetero_mse_in: str | None = None) -> Pat
                 "C": (ca[0] + 1.1, ca[1] - 0.5, ca[2] + 0.5),
                 "O": (ca[0] + 1.4, ca[1] - 1.5, ca[2] + 1.0),
             }
-            record = "HETATM" if hetero_mse_in == cid and i == 2 else "ATOM  "
-            resname = "MSE" if record == "HETATM" else THREE[aa]
+            other = (hetero or {}).get(cid, {}).get(i)  # a residue written as HETATM under this name (SEC, PYL ...)
+            record = "HETATM" if (hetero_mse_in == cid and i == 2) or other else "ATOM  "
+            resname = other or ("MSE" if record == "HETATM" else THREE[aa])
             for name, (x, y, z) in atoms.items():
                 lines.append(
-                    f"{record}{serial:5d} {name:<4} {resname:>3} {cid}{i + 1:4d}    {x:8.3f}{y:8.3f}{z:8.3f}{1.0:6.2f}{0.0:6.2f}          {name[0]:>2}"
+                    f"{record}{serial:5d} {name:<4} {resname:>3} {cid}{resseq}   {x:8.3f}{y:8.3f}{z:8.3f}{1.0:6.2f}{0.0:6.2f}          {name[0]:>2}"
                 )
                 serial += 1
         lines.append("TER")
@@ -106,6 +112,61 @@ def test_structure_checks_match_the_built_in_submit_checks(tmp_path):
     big = write_pdb(tmp_path / "big.pdb", {"A": "ALEK" * 101})
     with pytest.raises(job.InputError, match="exceeds the maximum of 400"):
         job.check_structure(str(big), "A")
+
+
+# The size cap and the design chain are checked against the positions ProteinMPNN's parser builds: it walks every residue NUMBER from
+# a chain's lowest to its highest (a placeholder X for each number the file skips, one position per insertion code), so a chain
+# numbered 1 and 9999 is featurised as 9999 positions. (id, chains, write_pdb options, design chain, positions ProteinMPNN reads
+# per chain, refusal regex or None).
+SIZE_CASES = [
+    ("consecutive", {"A": DESIGN, "B": TARGET}, {}, "A", {"A": 20, "B": 10}, None),
+    ("a gap that stays under the cap", {"A": DESIGN, "B": TARGET}, {"numbering": {"A": [*range(1, 11), *range(21, 31)]}}, "A",
+     {"A": 30, "B": 10}, None),
+    ("negative numbers and an insertion code", {"A": DESIGN, "B": TARGET},
+     {"numbering": {"A": [-3, -2, -1, 1, 2, "2A", 3, *range(4, 17)]}}, "A", {"A": 21, "B": 10}, None),
+    ("HETATM MSE is read, a terminal HETATM SEC is not", {"A": DESIGN, "B": TARGET}, {"hetero_mse_in": "A", "hetero": {"A": {19: "SEC"}}},
+     "A", {"A": 19, "B": 10}, None),
+    ("an interior HETATM SEC is a placeholder", {"A": DESIGN, "B": TARGET}, {"hetero": {"A": {9: "SEC"}}}, "A", {"A": 20, "B": 10}, None),
+    ("design chain numbered 1 and 9999", {"A": "AE", "B": TARGET}, {"numbering": {"A": [1, 9999]}}, "A",
+     {"A": 9999, "B": 10}, "reads 10009 positions"),
+    ("a gap in the target chain", {"A": DESIGN, "B": TARGET}, {"numbering": {"B": [*range(1, 6), *range(500, 505)]}}, "A",
+     {"A": 20, "B": 504}, "reads 524 positions"),
+    ("insertion codes push it past the cap", {"A": "ALEK" * 100 + "A"}, {"numbering": {"A": [*range(1, 400), "399A", "399B"]}}, "A",
+     {"A": 401}, "reads 401 positions"),
+    ("a chain id ProteinMPNN cannot read", {"-": DESIGN, "B": TARGET}, {}, "-", {"B": 10}, "cannot be redesigned"),
+]
+
+
+@pytest.mark.parametrize("case", SIZE_CASES, ids=[c[0] for c in SIZE_CASES])
+def test_the_size_cap_counts_the_positions_proteinmpnn_reads(tmp_path, case):
+    _, chains, options, chain, lengths, refusal = case
+    pdb = write_pdb(tmp_path / "a.pdb", chains, **options)
+    assert job.mpnn_chain_lengths(str(pdb)) == lengths
+    if refusal:
+        with pytest.raises(job.InputError, match=refusal):
+            job.check_structure(str(pdb), chain)
+    else:
+        job.check_structure(str(pdb), chain)
+
+
+@pytest.mark.parametrize("case", SIZE_CASES, ids=[c[0] for c in SIZE_CASES])
+def test_the_position_count_equals_what_the_vendored_parser_builds(tmp_path, case):
+    """Differential: mpnn_chain_lengths is a text mirror (this module is imported without torch); the parser is the truth."""
+    pytest.importorskip("torch")
+    pytest.importorskip("numpy")
+    from bettermpnn.mpnn.protein_mpnn_utils import parse_PDB
+
+    _, chains, options, _, lengths, _ = case
+    pdb = write_pdb(tmp_path / "a.pdb", chains, **options)
+    parsed = parse_PDB(str(pdb))[0]
+    assert {k.removeprefix("seq_chain_"): len(v) for k, v in parsed.items() if k.startswith("seq_chain_")} == lengths
+
+
+def test_a_residue_number_the_parser_cannot_read_is_refused_before_it_crashes_there(tmp_path):
+    pdb = write_pdb(tmp_path / "a.pdb", {"A": DESIGN, "B": TARGET})
+    pdb.write_text(pdb.read_text().replace("ALA A   1 ", "ALA A  x1 ", 1))
+    with pytest.raises(job.InputError, match="residue number this tool cannot read"):
+        job.check_structure(str(pdb), "A")
 
 
 def test_sequences_come_from_ca_atoms_and_modified_residues_keep_their_place(tmp_path):
@@ -244,6 +305,15 @@ def test_a_run_whose_every_fold_fails_fails_loudly_and_registers_nothing(stubbed
     with pytest.raises(RuntimeError, match="0 updates"):
         train.main()
     assert not (stubbed["run_dir"] / "checkpoints.jsonl").exists()
+
+
+def test_the_sidecar_reports_the_length_of_the_sequences_proteinmpnn_designs(stubbed, monkeypatch, tmp_path):
+    gapped = write_pdb(tmp_path / "gapped.pdb", {"A": DESIGN, "B": TARGET}, numbering={"A": [*range(1, 11), *range(21, 31)]})
+    monkeypatch.setenv("inputFile", str(gapped))
+    monkeypatch.setenv("steps", "2")
+    train.main()
+    sidecar = json.loads((_registered(stubbed["run_dir"]) / "tamarind_sidecar.json").read_text())
+    assert sidecar["design_chain_length"] == 30  # 20 residues, 10 skipped numbers: the sampled sequences are 30 long
 
 
 def test_predictor_samples_sorted_scored_sequences_from_the_registered_policy(stubbed, tmp_path):

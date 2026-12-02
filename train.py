@@ -88,7 +88,7 @@ def main():
         "chain": chain,
         "scaffold_sha256": _sha256(pdb),
         "scaffold_residues": _residue_count(pdb),
-        "design_chain_length": len(job.chain_sequences(pdb).get(chain, "")),
+        "design_chain_length": job.mpnn_chain_lengths(pdb)[chain],  # the length of the sequences it samples (gaps included)
         "hyperparameters": hp,
         "weights_file": CHECKPOINT_FILE,
         "note": "mpnn_final.pt is the policy after the last GRPO update; it is only meaningful for the scaffold it was trained on.",

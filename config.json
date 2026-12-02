@@ -6,7 +6,7 @@
   "cpu": 3,
   "inputs": [
     {"name": "inputFile", "type": "pdb", "extension": ["pdb"], "required": true, "displayName": "Scaffold Structure",
-     "descr": "The complex to optimise against: the designed chain and its target (and ligand, if any), as a PDB file. At most 400 residues."},
+     "descr": "The complex to optimise against: the designed chain and its target (and ligand, if any), as a PDB file. At most 400 residues; a gap in a chain's residue numbering counts as residues."},
     {"name": "chain", "type": "text", "default": "A", "required": true, "displayName": "Designed Chain",
      "descr": "The chain ID of the chain to redesign. It must be a protein chain in the structure."},
     {"name": "ligandSmiles", "type": "smiles", "required": false, "displayName": "Ligand SMILES",

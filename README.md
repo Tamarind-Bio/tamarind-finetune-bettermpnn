@@ -13,7 +13,7 @@ It is a port of Tamarind's built-in **BetterMPNN RL Sequence Optimization** tool
 
 ## What it trains
 
-You give a PDB with the chain to redesign and its target (at most 400 residues), the designed chain's ID, optionally a ligand SMILES
+You give a PDB with the chain to redesign and its target (at most 400 residues, numbering gaps counted), the designed chain's ID, optionally a ligand SMILES
 and the target chains' sequences. Each step samples 8 sequences for the designed chain from the current ProteinMPNN policy, folds each
 with the target (and ligand) using Protenix, turns the structure confidences into a reward (iptm 0.55, ptm 0.05, PAE 0.4, clash
 penalty 0.1), and applies one GRPO update with a KL penalty to the frozen starting policy. The result is a ProteinMPNN checkpoint that
@@ -83,6 +83,12 @@ plots, the best structures of each step and `mpnn_step_N.pt` every 10 steps into
 ## Differences from the built-in Tamarind tool
 
 - **Checkpoint:** one registered checkpoint, at the end (the built-in registers `mpnn_final.pt` as well); see above.
+- **Size cap:** the 400-residue cap also counts the positions ProteinMPNN reads, because it walks every residue number from a chain's
+  lowest to its highest and fills each number the file skips (and each insertion code) with a placeholder, and the designed chain's
+  sample, placeholders included, is the sequence Protenix folds. A chain numbered 1 and 9999 is 9999 positions to it, not two. The
+  built-in counted atom records only, so a structure of at most 400 residues whose gaps push ProteinMPNN's count past 400 ran there
+  and is refused here, with the per-chain counts in the message. A designed chain whose id is not a letter or a digit is refused too
+  (ProteinMPNN never reads it). A residue number the parser cannot read is refused instead of crashing mid-run.
 - **Per-step reporting:** `tm.log` from a one-method subclass of the vendored trainer (`_train_step`); the training loop is unmodified.
 - **Target alignments** come from the platform's `usesMsa` staging (`/app/inputs/msas/<n>.a3m`) and a `targetSequence` input, not from
   a field the website stamps from the uploaded structure.

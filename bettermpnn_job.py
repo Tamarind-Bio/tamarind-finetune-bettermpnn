@@ -11,7 +11,9 @@ What changed, and why (each is listed again in the README):
   * the Protenix weights and reference data are read from PROTENIX_DATA_DIR, which the image bakes (the built-in staged them at job
     start from a shared drive or a private bucket);
   * the ProteinMPNN starting weights are read from MPNN_WEIGHTS (baked), not /home/ubuntu/weights;
-  * errors are InputError, not the built-in's exit-2 marker.
+  * errors are InputError, not the built-in's exit-2 marker;
+  * the structure-size cap also counts the positions ProteinMPNN's parser reads (numbering gaps and insertion codes included), see
+    mpnn_chain_lengths: the built-in counted atom records only, so a chain numbered 1 and 9999 passed as two residues.
 """
 
 import glob
@@ -48,8 +50,45 @@ AA3_TO_1 = {
 }
 
 
+# The chain ids ProteinMPNN's parse_PDB tries (init_alphabet plus str(0..299); only the one-character ones can match a PDB column).
+MPNN_CHAIN_IDS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")
+
+
 class InputError(Exception):
     """A problem with the customer's structure or settings; the message is meant for them."""
+
+
+def mpnn_chain_lengths(pdb_path) -> dict:
+    """{chain_id: number of positions ProteinMPNN builds for that chain}, counted the way its parser counts them.
+
+    A pure-text mirror of bettermpnn/mpnn/protein_mpnn_utils.py parse_PDB_biounits (this module is imported without torch, so it
+    cannot call the parser; tests/test_smoke.py compares the two on fixtures). The parser walks every residue NUMBER from the
+    chain's lowest to its highest and inserts a placeholder (X, NaN coordinates) for each number the file skips, and one position
+    per insertion code, so a chain with residues 1 and 9999 is featurized as 9999 positions. ATOM records and HETATM MSE count;
+    every other HETATM is ignored; chain ids outside MPNN_CHAIN_IDS are never read. Raises InputError for a residue number the
+    parser cannot read (it would crash there, mid-run).
+    """
+    numbers = {}  # chain id -> {residue number: set of insertion codes}
+    with open(pdb_path, "rb") as fh:
+        for raw in fh:
+            line = raw.decode("utf-8", "ignore").rstrip()
+            if line[:6] == "HETATM" and line[17:20] == "MSE":
+                line = "ATOM  " + line[6:]
+            if line[:4] != "ATOM" or line[21:22] not in MPNN_CHAIN_IDS:
+                continue
+            text = line[22:27].strip()
+            try:
+                number, icode = (int(text[:-1]), text[-1]) if text[-1].isalpha() else (int(text), "")
+            except (ValueError, IndexError):
+                raise InputError(
+                    f"Chain {line[21]} has a residue number this tool cannot read ({text!r} in columns 23-27 of the line "
+                    f"'{line.strip()[:40]}'). Residue numbers must be whole numbers, optionally followed by an insertion-code letter."
+                ) from None
+            numbers.setdefault(line[21], {}).setdefault(number, set()).add(icode)
+    return {
+        cid: (max(nums) - min(nums) + 1) + sum(len(codes) - 1 for codes in nums.values())
+        for cid, nums in numbers.items()
+    }
 
 
 def check_protenix_data(root: str = PROTENIX_DATA_DIR) -> str:
@@ -101,6 +140,22 @@ def check_structure(pdb_path: str, chain: str) -> None:
             f"The uploaded structure has {len(residues)} residues, which exceeds the maximum of {MAX_RESIDUES}. Every "
             "optimization step cofolds the complex several times, so a larger structure makes the run time grow past the point "
             "where it can finish. Trim the structure to the designed chain and its target."
+        )
+    # The count above is atom records. ProteinMPNN is handed every residue NUMBER from each chain's lowest to its highest, and the
+    # designed chain's sample (placeholder X for each skipped number) is what Protenix folds, so the size that matters is this one.
+    lengths = mpnn_chain_lengths(pdb_path)
+    if chain not in lengths:
+        raise InputError(
+            f"Chain '{chain}' cannot be redesigned: ProteinMPNN reads chain ids made of a letter or a digit (A-Z, a-z, 0-9) only. "
+            "Rename the chain and resubmit."
+        )
+    positions = sum(lengths.values())
+    if positions > MAX_RESIDUES:
+        raise InputError(
+            f"ProteinMPNN reads {positions} positions in the uploaded structure, which exceeds the maximum of {MAX_RESIDUES}: it "
+            f"counts every residue number from each chain's first to its last, so numbering gaps count (the file has "
+            f"{len(residues)} residues). Positions per chain: {', '.join(f'{c} {n}' for c, n in sorted(lengths.items()))}. "
+            "Renumber the chains consecutively, or trim the structure to the designed chain and its target."
         )
 
 
