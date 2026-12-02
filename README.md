@@ -74,6 +74,11 @@ plots, the best structures of each step and `mpnn_step_N.pt` every 10 steps into
 - Output `predictions.csv`: `design_id`, `sequence`, `score` (the policy's own mean log-probability over the designed positions, at
   most 0, higher is better), `sequence_length`, `duplicate_of`; sorted by score, best first. Sampling is with replacement; repeats are
   reported, not dropped.
+- A request that fits one batch is sampled in one batch, exactly as the built-in tool does it. One batch of `numSequences` sequences over a
+  scaffold of up to 400 positions needs about 0.8 MB per sequence-position (measured on CPU), hundreds of GB at the form's maximum, so a
+  request that would not fit the card (75% of its memory) is sampled in consecutive chunks of whatever size does (about 35 on a T4 at 400
+  positions, so about 29 chunks for 1000 sequences; that figure was computed from the measurement, not run on a GPU). The chunks draw from the seeded random stream one after the other, so a chunked request is
+  reproducible with a seed but is not the sample one huge batch would have drawn; design ids and `duplicate_of` run across the chunks.
 - The built-in tool cannot tell whether you supplied the scaffold the model was trained on. This one stored the scaffold's sha256 and
   the chain, and prints a warning to the job log when either differs (it does not refuse: the built-in does not).
 - Models trained by this tool only. The built-in tool has no base-model mode for this one (a model is required).
@@ -89,6 +94,8 @@ plots, the best structures of each step and `mpnn_step_N.pt` every 10 steps into
   built-in counted atom records only, so a structure of at most 400 residues whose gaps push ProteinMPNN's count past 400 ran there
   and is refused here, with the per-chain counts in the message. A designed chain whose id is not a letter or a digit is refused too
   (ProteinMPNN never reads it). A residue number the parser cannot read is refused instead of crashing mid-run.
+- **Large predictor requests are chunked** (above): the built-in sampled `numSequences` in one batch whatever the scaffold size, which
+  cannot fit a T4 for a large request; requests that fit are unchanged.
 - **Per-step reporting:** `tm.log` from a one-method subclass of the vendored trainer (`_train_step`); the training loop is unmodified.
 - **Target alignments** come from the platform's `usesMsa` staging (`/app/inputs/msas/<n>.a3m`) and a `targetSequence` input, not from
   a field the website stamps from the uploaded structure.

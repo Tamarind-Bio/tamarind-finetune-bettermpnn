@@ -384,6 +384,62 @@ def build_generate_config(pdb_path, chain, weights, num_sequences, temperature, 
     return cfg
 
 
+# ----------------------------------------------------------------------------------------- sampling in bounded batches (predictor)
+
+# What one `generate` call (ProteinMPNN sample, then score) holds at its peak, measured on CPU with the real v_48_020 weights: 0.54 to
+# 0.80 MB per sequence-position (8 x 400, 16 x 200, 32 x 100 and 64 x 100 sequences x positions gave 799, 641, 722 and 536 KB). The
+# edge features are [batch, positions, 48, ...], so a batch of n sequences over L positions needs about n * L * this much.
+SAMPLE_BYTES_PER_POSITION = 800 * 1024
+GPU_BUDGET_FRACTION = 0.75  # of the device's memory: the rest is the CUDA context, allocator fragmentation and the weights
+CPU_BUDGET_BYTES = 4 * 2**30
+
+
+def sampling_budget_bytes(device) -> int:
+    """The memory one sampling batch may use on `device`: a fraction of the card's total (a stable property, so the chunk size does not
+    depend on what else is running), a fixed amount on the CPU."""
+    import torch
+
+    if str(device).startswith("cuda") and torch.cuda.is_available():
+        return int(torch.cuda.get_device_properties(device).total_memory * GPU_BUDGET_FRACTION)
+    return CPU_BUDGET_BYTES
+
+
+def sampling_chunk_size(n: int, positions: int, budget_bytes: int) -> int:
+    """How many sequences to sample per batch: all `n` when one batch fits the budget, otherwise as many as do (at least one)."""
+    return max(1, min(n, budget_bytes // (max(1, positions) * SAMPLE_BYTES_PER_POSITION)))
+
+
+def generate_rows(mpnn, config, positions: int, budget_bytes: int) -> list[dict]:
+    """bettermpnn.generate.generate_sequences, in batches that fit `budget_bytes`.
+
+    A request that fits one batch IS the vendored function, called unchanged, so it samples exactly what the built-in tool samples (same
+    seed, same rows). A request that does not (numSequences up to 1000 over a scaffold of up to 400 positions needs hundreds of GB in
+    one batch, which the built-in's single batch cannot hold either) is sampled in consecutive chunks: the random stream is consumed
+    chunk after chunk, so the rows are a function of the seed AND the chunk size, and differ from what one batch would have drawn.
+    Design ids number the sequences in the order they were sampled and `duplicate_of` names the first sampled copy across all chunks,
+    as in the single-batch rows; the rows are sorted by score, best first.
+    """
+    from dataclasses import replace
+
+    from bettermpnn.generate import generate_sequences
+
+    n = config.num_sequences
+    chunk = sampling_chunk_size(n, positions, budget_bytes)
+    if chunk >= n:
+        return generate_sequences(mpnn, config)
+    rows, first_copy, offset = [], {}, 0
+    while offset < n:
+        size = min(chunk, n - offset)
+        part = generate_sequences(mpnn, replace(config, num_sequences=size))
+        for row in sorted(part, key=lambda r: int(r["design_id"].rsplit("_", 1)[1])):  # back to the order they were sampled in
+            i = offset + int(row["design_id"].rsplit("_", 1)[1])
+            first = first_copy.setdefault(row["sequence"], i)
+            rows.append({**row, "design_id": f"design_{i}", "duplicate_of": "" if first == i else f"design_{first}"})
+        offset += size
+    rows.sort(key=lambda r: r["score"], reverse=True)  # stable, like the vendored sort: ties stay in sampling order
+    return rows
+
+
 def write_config(cfg: dict, path) -> str:
     Path(path).parent.mkdir(parents=True, exist_ok=True)
     with open(path, "w") as f:

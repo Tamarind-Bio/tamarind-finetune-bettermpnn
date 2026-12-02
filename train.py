@@ -286,7 +286,6 @@ class BettermpnnSampler:
 
     def predict(self, inputs):
         from bettermpnn.config import Config
-        from bettermpnn.generate import generate_sequences
 
         inputs = dict(inputs or {})
         pdb = _input_path("inputFile", inputs)
@@ -310,7 +309,9 @@ class BettermpnnSampler:
             mode="generate", pdb=pdb, chain=chain, design_chain_id=chain, num_sequences=int(numbers["numSequences"]),
             temperature=float(numbers["temperature"]), seed=seed,
         )
-        return generate_sequences(self.mpnn, config)
+        # The whole structure is in the batch (every chain, not only the designed one), so its positions size the chunks.
+        positions = sum(job.mpnn_chain_lengths(pdb).values())
+        return job.generate_rows(self.mpnn, config, positions, job.sampling_budget_bytes(self.device))
 
     def _warn_if_other_scaffold(self, pdb: str, chain: str) -> None:
         """The checkpoint is target-specific. The built-in tool cannot tell; this one stored the scaffold's hash, so it says so."""

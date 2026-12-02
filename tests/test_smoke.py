@@ -357,3 +357,94 @@ def test_predictor_refuses_a_chain_that_is_not_in_the_structure(stubbed, tmp_pat
         sampler.predict({"inputFile": str(stubbed["pdb"]), "chain": "Z"})
     with pytest.raises(RuntimeError, match="Number of sequences"):
         sampler.predict({"inputFile": str(stubbed["pdb"]), "chain": "A", "numSequences": 5000})
+
+
+# ---------------------------------------------------------------------------------------------- sampling in bounded batches
+
+
+@pytest.mark.parametrize(
+    ("n", "positions", "budget_gib", "expected"),
+    [
+        (20, 400, 11.3, 20),  # the default request fits one batch on a T4 (11.3 GiB is 75% of its memory): the vendored function is called unchanged
+        (1000, 10, 11.3, 1000),  # a tiny scaffold fits a thousand sequences in one batch
+        (1000, 400, 11.3, 37),  # the advertised maximum over the largest scaffold: 37 per batch at 11.3 GiB (about a T4 at 75%)
+        (1000, 400, 0.0001, 1),  # a budget below one sequence still samples one at a time
+        (7, 30, 0.0, 1),
+    ],
+)
+def test_sampling_batch_size_follows_the_memory_budget(n, positions, budget_gib, expected):
+    assert job.sampling_chunk_size(n, positions, int(budget_gib * 2**30)) == expected
+
+
+def _generate_config(pdb, num_sequences, temperature=0.3, redesign=()):
+    from bettermpnn.config import Config, DesignConfig
+
+    return Config(mode="generate", pdb=str(pdb), chain="A", design_chain_id="A", num_sequences=num_sequences,
+                  temperature=temperature, design=DesignConfig(redesign_residues=list(redesign)))
+
+
+def _spy_sample(monkeypatch, mpnn):
+    """Record the batch size of every call to ProteinMPNN's sampler."""
+    sizes, original = [], mpnn.sample
+
+    def sample(pdb_path, chain, n, *args, **kwargs):
+        sizes.append(n)
+        return original(pdb_path, chain, n, *args, **kwargs)
+
+    monkeypatch.setattr(mpnn, "sample", sample)
+    return sizes
+
+
+def test_a_request_too_big_for_one_batch_is_sampled_in_bounded_chunks(weights, tmp_path, monkeypatch):
+    from bettermpnn.mpnn import MPNNModel
+
+    pdb = write_pdb(tmp_path / "scaffold.pdb", {"A": DESIGN, "B": TARGET})
+    positions = sum(job.mpnn_chain_lengths(str(pdb)).values())
+    mpnn = MPNNModel.load(str(weights), device="cpu")
+    sizes = _spy_sample(monkeypatch, mpnn)
+    budget = 3 * positions * job.SAMPLE_BYTES_PER_POSITION  # three sequences per batch
+
+    train.set_seed(5)
+    config = _generate_config(pdb, 7, redesign=["A3"])  # one designed position: the sequences repeat, within and across chunks
+    rows = job.generate_rows(mpnn, config, positions, budget)
+
+    assert sizes == [3, 3, 1]  # bounded batches, not one batch of seven
+    assert len(rows) == 7
+    assert sorted(r["design_id"] for r in rows) == sorted(f"design_{i}" for i in range(7))  # each sampled sequence once, numbered globally
+    assert [r["score"] for r in rows] == sorted((r["score"] for r in rows), reverse=True)
+    assert all(len(r["sequence"]) == len(DESIGN) and r["sequence_length"] == len(DESIGN) for r in rows)
+    first = {}  # a repeat names the first sampled copy ACROSS chunks
+    for r in sorted(rows, key=lambda r: int(r["design_id"].split("_")[1])):
+        first.setdefault(r["sequence"], r["design_id"])
+    assert any(first[r["sequence"]] != r["design_id"] and int(r["design_id"].split("_")[1]) >= 3 for r in rows), "no repeat across chunks"
+    for r in rows:
+        assert r["duplicate_of"] == ("" if first[r["sequence"]] == r["design_id"] else first[r["sequence"]])
+    train.set_seed(5)
+    assert job.generate_rows(mpnn, config, positions, budget) == rows  # the seed still reproduces it
+
+
+def test_a_request_that_fits_one_batch_is_the_vendored_function_unchanged(weights, tmp_path, monkeypatch):
+    from bettermpnn.generate import generate_sequences
+    from bettermpnn.mpnn import MPNNModel
+
+    pdb = write_pdb(tmp_path / "scaffold.pdb", {"A": DESIGN, "B": TARGET})
+    mpnn = MPNNModel.load(str(weights), device="cpu")
+    sizes = _spy_sample(monkeypatch, mpnn)
+    train.set_seed(9)
+    expected = generate_sequences(mpnn, _generate_config(pdb, 7, temperature=0.3))
+    train.set_seed(9)
+    assert job.generate_rows(mpnn, _generate_config(pdb, 7, temperature=0.3), 30, 10 * 2**30) == expected
+    assert sizes == [7, 7]
+
+
+def test_the_predictor_batches_a_large_request_by_the_positions_of_the_whole_structure(weights, tmp_path, monkeypatch):
+    pdb = write_pdb(tmp_path / "scaffold.pdb", {"A": DESIGN, "B": TARGET})  # 30 positions across both chains
+    artifact = tmp_path / "artifact"
+    artifact.mkdir()
+    (artifact / train.CHECKPOINT_FILE).write_bytes(Path(weights).read_bytes())  # the starting policy has the trained policy's format
+    sampler = train.BettermpnnSampler()
+    sampler.load(artifact)
+    sizes = _spy_sample(monkeypatch, sampler.mpnn)
+    monkeypatch.setattr(job, "sampling_budget_bytes", lambda device: 4 * 30 * job.SAMPLE_BYTES_PER_POSITION)
+    rows = sampler.predict({"inputFile": str(pdb), "chain": "A", "numSequences": 9, "temperature": 0.3, "seed": 1})
+    assert sizes == [4, 4, 1] and len(rows) == 9
