@@ -1,0 +1,289 @@
+"""CPU smoke for BetterMPNN: the REAL GRPO loop (vendored trainer, ProteinMPNN sampling and log-probabilities, advantages, Adam
+update) and the REAL predictor, with ONE stub: the Protenix reward is replaced by tests/stub_env.py, a deterministic helix-fraction
+score. Nothing in the Protenix environment, the image, or a GPU is exercised here (see the README's "Not built or run").
+
+The structure fixture is built in code (a synthetic two-chain helix); the ProteinMPNN starting weights are the public
+dauparas/ProteinMPNN file (6.7 MB, MIT), downloaded once to a temp folder and checked against a sha256; the tests that need torch
+and those weights skip when either is unavailable. No data file is committed.
+"""
+
+import hashlib
+import json
+import math
+import os
+import subprocess
+import sys
+import tempfile
+import urllib.request
+from pathlib import Path
+
+import pytest
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+sys.path.insert(0, str(ROOT / "tests"))
+
+pytest.importorskip("tamarind")
+pytest.importorskip("yaml")
+
+import bettermpnn_job as job  # noqa: E402
+import train  # noqa: E402
+
+WEIGHTS_URL = "https://github.com/dauparas/ProteinMPNN/raw/8907e6671bfbfc92303b5f79c4b5e6ce47cdef57/vanilla_model_weights/v_48_020.pt"
+WEIGHTS_SHA256 = "c9cb4a671d79604111231f8dbfc7c590e06f1197453b7a6854ac6661a642f5bd"
+
+THREE = {"A": "ALA", "E": "GLU", "L": "LEU", "K": "LYS", "G": "GLY", "S": "SER", "V": "VAL", "D": "ASP", "T": "THR", "I": "ILE"}
+
+
+def write_pdb(path: Path, chains: dict, hetero_mse_in: str | None = None) -> Path:
+    """A synthetic complex: each chain a helix of CA/N/C/O atoms (enough for ProteinMPNN's featuriser). chains: {id: sequence}."""
+    lines, serial = [], 1
+    for chain_index, (cid, seq) in enumerate(chains.items()):
+        for i, aa in enumerate(seq):
+            angle = math.radians(100 * i)
+            ca = (2.3 * math.cos(angle) + 12.0 * chain_index, 2.3 * math.sin(angle), 1.5 * i)
+            atoms = {
+                "N": (ca[0] - 1.2, ca[1] - 0.3, ca[2] - 0.4),
+                "CA": ca,
+                "C": (ca[0] + 1.1, ca[1] - 0.5, ca[2] + 0.5),
+                "O": (ca[0] + 1.4, ca[1] - 1.5, ca[2] + 1.0),
+            }
+            record = "HETATM" if hetero_mse_in == cid and i == 2 else "ATOM  "
+            resname = "MSE" if record == "HETATM" else THREE[aa]
+            for name, (x, y, z) in atoms.items():
+                lines.append(
+                    f"{record}{serial:5d} {name:<4} {resname:>3} {cid}{i + 1:4d}    {x:8.3f}{y:8.3f}{z:8.3f}{1.0:6.2f}{0.0:6.2f}          {name[0]:>2}"
+                )
+                serial += 1
+        lines.append("TER")
+    lines.append("END")
+    path.write_text("\n".join(lines) + "\n")
+    return path
+
+
+TARGET = "GSKVTEIDLK"
+DESIGN = "AELKGSVDTIAELKGSVDTI"
+
+
+# ---------------------------------------------------------------------------------------------- contract and inputs (CI)
+
+
+def test_decorated_block_is_what_the_platform_will_read():
+    from tamarind.finetune.decorators import registered
+
+    block = registered("training_run")["block"]
+    assert block["objective"] == {"metric": "train/mean_reward", "mode": "max"}
+    assert block["timeoutHours"] == 16
+    hp = block["hyperparameters"]
+    assert set(hp) == {"steps", "temperature", "seed"}
+    assert (hp["steps"]["default"], hp["steps"]["min"], hp["steps"]["max"]) == (40, 1, 40)
+    assert (hp["temperature"]["default"], hp["temperature"]["min"], hp["temperature"]["max"]) == (0.3, 0.01, 1.0)
+    assert "default" not in hp["seed"] and (hp["seed"]["min"], hp["seed"]["max"]) == (0, 4294967295)
+    assert len(block["plots"]) <= 12
+    predictor = registered("predictor")["block"]
+    assert {i["name"] for i in predictor["inputs"]} == {"inputFile", "chain", "numSequences", "temperature", "seed"}
+    assert [c["name"] for c in predictor["producedOutputs"][0]["columns"]] == [
+        "design_id", "sequence", "score", "sequence_length", "duplicate_of"]
+    assert (predictor["gpuType"], predictor["memory"]) == ("T4", "8Gi")
+    config = json.loads((ROOT / "config.json").read_text())
+    names = {entry["name"] for entry in config["inputs"]}
+    assert not names & set(hp)
+    assert not names & {"model", "modelId", "baseModel", "trainingJob", "task"}
+    msa = [e for e in config["inputs"] if e.get("usesMsa")]
+    assert len(msa) == 1 and msa[0]["type"] == "sequence"
+
+
+def test_structure_checks_match_the_built_in_submit_checks(tmp_path):
+    pdb = write_pdb(tmp_path / "a.pdb", {"A": DESIGN, "B": TARGET})
+    job.check_structure(str(pdb), "A")
+    job.check_structure(str(pdb), "B")
+    with pytest.raises(job.InputError, match="Chain 'C' is not a protein chain.*A, B"):
+        job.check_structure(str(pdb), "C")
+    empty = tmp_path / "empty.pdb"
+    empty.write_text("HETATM    1  C1  LIG A   1       0.0   0.0   0.0\nEND\n")
+    with pytest.raises(job.InputError, match="no ATOM records"):
+        job.check_structure(str(empty), "A")
+    big = write_pdb(tmp_path / "big.pdb", {"A": "ALEK" * 101})
+    with pytest.raises(job.InputError, match="exceeds the maximum of 400"):
+        job.check_structure(str(big), "A")
+
+
+def test_sequences_come_from_ca_atoms_and_modified_residues_keep_their_place(tmp_path):
+    pdb = write_pdb(tmp_path / "a.pdb", {"A": DESIGN, "B": TARGET}, hetero_mse_in="B")
+    seqs = job.chain_sequences(str(pdb))
+    assert seqs["A"] == DESIGN
+    assert len(seqs["B"]) == len(TARGET) and seqs["B"][2] == "M"  # MSE counted as M, no position lost
+
+
+def test_target_alignments_are_matched_by_their_query_not_their_filename(tmp_path):
+    pdb = write_pdb(tmp_path / "a.pdb", {"A": DESIGN, "B": TARGET})
+    msa = tmp_path / "msas"
+    msa.mkdir()
+    # filename index 1 holds a DIFFERENT chain's alignment; index 2 holds the target's (ColabFold style: '#' header, '>101' name)
+    (msa / "1.a3m").write_text("#12\t1\n>101\nMKTAYIAKQRQ\n>hit\nMKTAYIAKQRQ\n")
+    (msa / "2.a3m").write_text(f"#{len(TARGET)}\t1\n>101\n{TARGET}\n>hit\n{TARGET.lower()[:5]}--{TARGET[7:]}\n")
+    aligned = job.staged_target_alignments(str(msa))
+    assert set(aligned) == {"MKTAYIAKQRQ", TARGET}
+    template = tmp_path / "work" / "t.json"
+    index = job.build_template(str(pdb), "A", "CCO", str(template), str(tmp_path / "work" / "msa"), aligned)
+    data = json.loads(template.read_text())
+    assert index == 0
+    protein = {s["protein"]["id"][0]: s["protein"] for s in data["sequences"] if "protein" in s}
+    assert protein["B"]["unpairedMsaPath"] == str(msa / "2.a3m")  # content match, not index
+    assert protein["A"]["unpairedMsaPath"].endswith("A_unpaired.a3m")  # the design chain is always single-sequence
+    assert Path(protein["A"]["unpairedMsaPath"]).read_text() == f">query\n{DESIGN}\n"
+    assert any("ligand" in s and s["ligand"]["smiles"] == "CCO" and s["ligand"]["id"] == ["L"] for s in data["sequences"])
+
+
+def test_a_design_chain_with_an_unknown_residue_is_refused(tmp_path):
+    pdb = write_pdb(tmp_path / "a.pdb", {"A": DESIGN, "B": TARGET})
+    text = pdb.read_text().replace("GLU A   2", "UNK A   2")
+    pdb.write_text(text)
+    with pytest.raises(job.InputError, match="cannot represent"):
+        job.build_template(str(pdb), "A", None, str(tmp_path / "t.json"), str(tmp_path / "msa"), {})
+
+
+def test_missing_protenix_data_fails_with_the_sentinel_names(tmp_path):
+    with pytest.raises(RuntimeError, match="checkpoint/protenix_base_20250630_v1.0.0.pt"):
+        job.check_protenix_data(str(tmp_path))
+    for prefix, name in job.PROTENIX_SENTINELS:
+        (tmp_path / prefix).mkdir()
+        (tmp_path / prefix / name).write_text("x")
+    assert job.check_protenix_data(str(tmp_path)) == str(tmp_path)
+
+
+# ---------------------------------------------------------------------------------------------- real GRPO loop (needs torch + weights)
+
+
+@pytest.fixture(scope="module")
+def weights():
+    pytest.importorskip("torch")
+    pytest.importorskip("numpy")
+    cache = Path(os.environ.get("BETTERMPNN_TEST_WEIGHTS", Path(tempfile.gettempdir()) / "bettermpnn-test-weights" / "v_48_020.pt"))
+    if not cache.is_file():
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with urllib.request.urlopen(WEIGHTS_URL, timeout=120) as response:  # noqa: S310 - a pinned public URL
+                cache.write_bytes(response.read())
+        except OSError as exc:
+            pytest.skip(f"ProteinMPNN weights unavailable offline: {exc}")
+    if hashlib.sha256(cache.read_bytes()).hexdigest() != WEIGHTS_SHA256:
+        pytest.skip("cached ProteinMPNN weights do not match the pinned sha256")
+    return cache
+
+
+@pytest.fixture
+def stubbed(monkeypatch, tmp_path, weights):
+    """Point the job at the public weights, fake Protenix data, and the stub reward; run in a temp run dir."""
+    import bettermpnn.environment as environments
+
+    data = tmp_path / "protenix_data"
+    for prefix, name in job.PROTENIX_SENTINELS:
+        (data / prefix).mkdir(parents=True)
+        (data / prefix / name).write_text("stub")  # the files only have to exist: the stub reward never opens them
+    monkeypatch.setattr(job, "MPNN_WEIGHTS", str(weights))
+    monkeypatch.setattr(job, "PROTENIX_DATA_DIR", str(data))
+    monkeypatch.setattr(job, "check_protenix_data", lambda root=str(data): root)
+    monkeypatch.setattr(job, "environment_section", lambda template, index: {"type": "stub"})
+    monkeypatch.setitem(environments.ENVIRONMENTS, "stub", "stub_env:StubEnvironment")
+    run_dir = tmp_path / "run"
+    pdb = write_pdb(tmp_path / "scaffold.pdb", {"A": DESIGN, "B": TARGET})
+    monkeypatch.setenv("TAMARIND_RUN_DIR", str(run_dir))
+    monkeypatch.setenv("TAMARIND_HYPERPARAMETERS", "")
+    monkeypatch.setenv("inputFile", str(pdb))
+    monkeypatch.setenv("chain", "A")
+    monkeypatch.setenv("steps", "4")
+    monkeypatch.setenv("seed", "7")
+    monkeypatch.delenv("STUB_FAIL", raising=False)
+    return {"run_dir": run_dir, "pdb": pdb}
+
+
+def _registered(run_dir: Path) -> Path:
+    records = [json.loads(line) for line in (run_dir / "checkpoints.jsonl").read_text().splitlines()]
+    live = [r for r in records if (Path(r["path"]) / "mpnn_final.pt").is_file()]
+    return Path(max(live, key=lambda r: r["metrics"]["train/mean_reward"])["path"])
+
+
+def test_training_reports_per_step_reward_and_registers_the_final_policy(stubbed):
+    train.main()
+    run_dir = stubbed["run_dir"]
+    checked = subprocess.run(
+        [sys.executable, "dev/check_conformance.py", str(run_dir), "--objective", "train/mean_reward:max",
+         "--require-file", "mpnn_final.pt", "--require-file", "tamarind_sidecar.json", "--source", "train.py"],
+        capture_output=True, text=True, cwd=ROOT,
+    )
+    assert checked.returncode == 0, checked.stdout + checked.stderr
+    rows = [json.loads(line) for line in (run_dir / "metrics.jsonl").read_text().splitlines()]
+    curve = [r for r in rows if "step" in r and "train/step_seconds" in r]
+    assert [r["step"] for r in curve] == [1, 2, 3, 4]  # 1-based, one per GRPO step
+    for key in ("train/mean_reward", "train/max_reward", "train/min_reward", "train/loss", "train/kl", "train/policy_loss",
+                "train/n_failed", "train/iptm", "train/ptm", "train/mean_pae", "train/updated"):
+        assert key in curve[0], key
+    assert all(r["train/updated"] == 1.0 for r in curve)
+    # the registered checkpoint: the last step's metrics, the final policy, and the sidecar the predictor and a human read
+    chosen = _registered(run_dir)
+    assert {p.name for p in chosen.iterdir()} >= {"mpnn_final.pt", "tamarind_sidecar.json", "training_results.json"}
+    record = json.loads((run_dir / "checkpoints.jsonl").read_text().splitlines()[-1])
+    assert record["step"] == 4 and record["metrics"]["train/mean_reward"] == curve[-1]["train/mean_reward"]
+    sidecar = json.loads((chosen / "tamarind_sidecar.json").read_text())
+    assert sidecar["chain"] == "A" and sidecar["design_chain_length"] == len(DESIGN) and sidecar["scaffold_residues"] == len(DESIGN) + len(TARGET)
+    assert sidecar["scaffold_sha256"] == hashlib.sha256(stubbed["pdb"].read_bytes()).hexdigest()
+    summary = rows[-1]
+    assert summary["final/train/updates"] == 4 and "step" not in summary
+    # the policy moved: the registered weights differ from the starting ones
+    import torch
+
+    start = torch.load(job.MPNN_WEIGHTS, map_location="cpu", weights_only=False)["model_state_dict"]
+    end = torch.load(chosen / "mpnn_final.pt", map_location="cpu", weights_only=False)["model_state_dict"]
+    assert any(not torch.equal(start[k], end[k]) for k in start)
+
+
+def test_a_run_whose_every_fold_fails_fails_loudly_and_registers_nothing(stubbed, monkeypatch):
+    monkeypatch.setenv("STUB_FAIL", "1")
+    monkeypatch.setenv("steps", "2")
+    with pytest.raises(RuntimeError, match="0 updates"):
+        train.main()
+    assert not (stubbed["run_dir"] / "checkpoints.jsonl").exists()
+
+
+def test_predictor_samples_sorted_scored_sequences_from_the_registered_policy(stubbed, tmp_path):
+    train.main()
+    weights_dir = _registered(stubbed["run_dir"])
+    out = tmp_path / "predictions.csv"
+    command = [sys.executable, "-m", "tamarind.finetune", "predict", "--predictor", "train.py:BettermpnnSampler", "--weights", str(weights_dir),
+               "--input", f"inputFile={stubbed['pdb']}", "--input", "chain=A", "--input", "numSequences=12", "--input", "seed=3"]
+    env = {**os.environ, "TAMARIND_RUN_DIR": str(tmp_path / "predict_run")}
+    done = subprocess.run([*command, "--out", str(out)], cwd=ROOT, env=env, capture_output=True, text=True)
+    assert done.returncode == 0, done.stdout[-1500:] + done.stderr[-3000:]
+    import csv
+
+    rows = list(csv.DictReader(out.open()))
+    assert list(rows[0]) == ["design_id", "sequence", "score", "sequence_length", "duplicate_of"]
+    assert len(rows) == 12
+    scores = [float(r["score"]) for r in rows]
+    assert scores == sorted(scores, reverse=True) and all(s <= 0 for s in scores)  # mean log-probability, best first
+    assert all(len(r["sequence"]) == len(DESIGN) and int(float(r["sequence_length"])) == len(DESIGN) for r in rows)
+    first = {}  # repeats are reported against the copy sampled FIRST (lowest design number), whatever the sort order
+    for r in sorted(rows, key=lambda r: int(r["design_id"].split("_")[1])):
+        first.setdefault(r["sequence"], r["design_id"])
+    for r in rows:
+        assert r["duplicate_of"] == ("" if first[r["sequence"]] == r["design_id"] else first[r["sequence"]])
+    again = tmp_path / "again.csv"
+    subprocess.run([*command, "--out", str(again)], cwd=ROOT, env=env, capture_output=True, text=True, check=True)
+    assert [r["sequence"] for r in csv.DictReader(again.open())] == [r["sequence"] for r in rows]  # the seed makes it reproducible
+    checked = subprocess.run(
+        [sys.executable, "dev/check_conformance.py", str(stubbed["run_dir"]), "--objective", "train/mean_reward:max", "--predictions", str(out),
+         "--columns", "design_id,sequence,score,sequence_length,duplicate_of"],
+        capture_output=True, text=True, cwd=ROOT,
+    )
+    assert checked.returncode == 0, checked.stdout + checked.stderr
+
+
+def test_predictor_refuses_a_chain_that_is_not_in_the_structure(stubbed, tmp_path):
+    train.main()
+    sampler = train.BettermpnnSampler()
+    sampler.load(_registered(stubbed["run_dir"]))
+    with pytest.raises(RuntimeError, match="Chain 'Z' is not a protein chain"):
+        sampler.predict({"inputFile": str(stubbed["pdb"]), "chain": "Z"})
+    with pytest.raises(RuntimeError, match="Number of sequences"):
+        sampler.predict({"inputFile": str(stubbed["pdb"]), "chain": "A", "numSequences": 5000})
