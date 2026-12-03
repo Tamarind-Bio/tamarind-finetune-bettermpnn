@@ -221,6 +221,28 @@ def test_the_ligand_gets_a_chain_id_no_protein_chain_uses(tmp_path, case):
     assert [entry["id"] for entry in ligand] == [[expected]] and expected not in chain_ids
 
 
+@pytest.mark.parametrize(
+    ("hetero", "refusal"),
+    [
+        pytest.param({"B": {4: "SEC"}}, "target chain 'B' contains selenocysteine", id="a SEC in the target chain"),
+        pytest.param({"B": {4: "PYL"}}, "target chain 'B' contains pyrrolysine", id="a PYL in the target chain"),
+        pytest.param({"A": {4: "SEC"}}, None, id="a SEC in the design chain is replaced by the sample at every fold"),
+    ],
+)
+def test_a_target_chain_protenix_cannot_read_is_refused_up_front(tmp_path, hetero, refusal):
+    """Protenix's input parser has no letter for U or O (a direct lookup of the 20 standard letters plus X): every fold would raise
+    in its data loader, the trainer would run every step and only then report zero updates. The built-in sends the same sequence."""
+    pdb = write_pdb(tmp_path / "a.pdb", {"A": DESIGN, "B": TARGET}, hetero=hetero)
+    template = tmp_path / "work" / "t.json"
+    if refusal:
+        with pytest.raises(job.InputError, match=refusal):
+            job.build_template(str(pdb), "A", None, str(template), str(tmp_path / "msa"), {})
+        assert not template.exists()  # nothing half-written for the run to pick up
+    else:
+        job.build_template(str(pdb), "A", None, str(template), str(tmp_path / "msa"), {})
+        assert template.exists()
+
+
 def test_a_design_chain_with_an_unknown_residue_is_refused(tmp_path):
     pdb = write_pdb(tmp_path / "a.pdb", {"A": DESIGN, "B": TARGET})
     text = pdb.read_text().replace("GLU A   2", "UNK A   2")

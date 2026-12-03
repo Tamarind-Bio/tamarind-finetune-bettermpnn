@@ -96,6 +96,10 @@ plots, the best structures of each step and `mpnn_step_N.pt` every 10 steps into
   (ProteinMPNN never reads it). A residue number the parser cannot read is refused instead of crashing mid-run.
 - **Large predictor requests are chunked** (above): the built-in sampled `numSequences` in one batch whatever the scaffold size, which
   cannot fit a T4 for a large request; requests that fit are unchanged.
+- **Selenocysteine and pyrrolysine in a target chain are refused.** The built-in turned them into `U` and `O` and sent them to Protenix,
+  whose input parser has no letter for either (it looks the 20 standard letters and `X` up directly), so every fold of that job failed
+  and the job ran every step before reporting zero updates. Here the job is refused up front, naming the chain and the residue; replace
+  them with cysteine or lysine in the file. A `SEC` in the designed chain is unaffected (its template sequence is replaced by ProteinMPNN's sample at every fold).
 - **Ligand chain id.** The ligand takes the built-in's first free id of `LXYZWVU0123456789`; a structure that uses all seventeen of those (the
   built-in raised a bare `StopIteration`) gives it the first free other letter or digit, and one that uses every one-character id is refused
   with a message.

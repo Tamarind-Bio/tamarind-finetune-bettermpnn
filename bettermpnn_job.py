@@ -249,6 +249,12 @@ def staged_target_alignments(msa_dir=PLATFORM_MSA_DIR):
 LIGAND_CHAIN_IDS = "LXYZWVU0123456789" + "".join(sorted(MPNN_CHAIN_IDS - set("LXYZWVU0123456789")))
 
 
+# One-letter codes this module gives to residues Protenix's input format has no letter for: Protenix maps a protein sequence through a direct
+# lookup of the 20 standard letters plus X (protenix/data/inference/json_parser.py PROTEIN_1to3, v2.0.0), so a U or an O raises KeyError in
+# its data loader and every fold of the run fails.
+PROTENIX_UNSUPPORTED = {"U": "selenocysteine (SEC)", "O": "pyrrolysine (PYL)"}
+
+
 def ligand_chain_id(used) -> str:
     """The first chain id of LIGAND_CHAIN_IDS that no protein chain of the structure uses; a structure that uses every one is refused."""
     free = next((c for c in LIGAND_CHAIN_IDS if c not in used), None)
@@ -296,6 +302,17 @@ def build_template(pdb_path, design_chain, ligand_smiles, template_path, msa_dir
             f"chain '{design_chain}' has no amino-acid residues in the uploaded structure. "
             f"Chains with residues: {', '.join(sorted(chains)) or 'none'}."
         )
+
+    # A target chain's sequence goes to Protenix as it is, and Protenix cannot read U or O. The DESIGN chain is exempt: its template
+    # sequence is replaced by ProteinMPNN's sample at every fold, and that alphabet has neither letter.
+    for cid, seq in chains.items():
+        bad = sorted({PROTENIX_UNSUPPORTED[c] for c in seq if c in PROTENIX_UNSUPPORTED})
+        if cid != design_chain and bad:
+            raise InputError(
+                f"target chain '{cid}' contains {' and '.join(bad)}, which Protenix cannot fold (its sequence alphabet is the 20 standard "
+                "amino acids plus X), so every scoring run of this job would fail. Replace the residue (selenocysteine with cysteine, "
+                "pyrrolysine with lysine) in the file and resubmit."
+            )
 
     sequences, design_index = [], None
     unaligned_targets = []
