@@ -96,6 +96,9 @@ plots, the best structures of each step and `mpnn_step_N.pt` every 10 steps into
   (ProteinMPNN never reads it). A residue number the parser cannot read is refused instead of crashing mid-run.
 - **Large predictor requests are chunked** (above): the built-in sampled `numSequences` in one batch whatever the scaffold size, which
   cannot fit a T4 for a large request; requests that fit are unchanged.
+- **Ligand chain id.** The ligand takes the built-in's first free id of `LXYZWVU0123456789`; a structure that uses all seventeen of those (the
+  built-in raised a bare `StopIteration`) gives it the first free other letter or digit, and one that uses every one-character id is refused
+  with a message.
 - **Fold outputs are deleted after each step.** The vendored trainer honours `cleanup_predictions` (on by default) for the decoy folds only, so
   the built-in left every target fold's Protenix input and prediction on disk. Here each step's `af3_inputs/step_<s>_variant_<i>` and
   `af3_predictions/step_<s>_variant_<i>` are removed once the step has been scored and its best variant's structure copied into

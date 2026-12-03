@@ -196,6 +196,31 @@ def test_target_alignments_are_matched_by_their_query_not_their_filename(tmp_pat
     assert any("ligand" in s and s["ligand"]["smiles"] == "CCO" and s["ligand"]["id"] == ["L"] for s in data["sequences"])
 
 
+LIGAND_ID_CASES = [
+    ("two chains: the built-in's first choice", "AB", "L", None),
+    ("L is taken: the next preferred", "LA", "X", None),
+    ("every preferred id is taken: the first other id", "LXYZWVU0123456789", "A", None),
+    ("the first other ids are taken too", "LXYZWVU0123456789AB", "C", None),
+    ("every id ProteinMPNN reads is taken", "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789", None, "uses every one-character chain id"),
+]
+
+
+@pytest.mark.parametrize("case", LIGAND_ID_CASES, ids=[c[0] for c in LIGAND_ID_CASES])
+def test_the_ligand_gets_a_chain_id_no_protein_chain_uses(tmp_path, case):
+    """The built-in's allocator (the first of "LXYZWVU0123456789" not in use) raised a bare StopIteration for a structure that
+    uses all seventeen; ids it could allocate are unchanged, and the rest come from the other ids ProteinMPNN reads."""
+    _, chain_ids, expected, refusal = case
+    pdb = write_pdb(tmp_path / "a.pdb", {c: "AE" for c in chain_ids})  # one two-residue chain per id
+    template = tmp_path / "work" / "t.json"
+    if refusal:
+        with pytest.raises(job.InputError, match=refusal):
+            job.build_template(str(pdb), chain_ids[0], "CCO", str(template), str(tmp_path / "msa"), {})
+        return
+    job.build_template(str(pdb), chain_ids[0], "CCO", str(template), str(tmp_path / "msa"), {})
+    ligand = [s["ligand"] for s in json.loads(template.read_text())["sequences"] if "ligand" in s]
+    assert [entry["id"] for entry in ligand] == [[expected]] and expected not in chain_ids
+
+
 def test_a_design_chain_with_an_unknown_residue_is_refused(tmp_path):
     pdb = write_pdb(tmp_path / "a.pdb", {"A": DESIGN, "B": TARGET})
     text = pdb.read_text().replace("GLU A   2", "UNK A   2")

@@ -244,6 +244,22 @@ def staged_target_alignments(msa_dir=PLATFORM_MSA_DIR):
     return found
 
 
+# The ligand's chain id: the built-in's preferred letters first, in its order (run_bettermpnn.py: next(c for c in "LXYZWVU0123456789"
+# if c not in used), which raised a bare StopIteration once a structure used all seventeen), then every other id ProteinMPNN reads.
+LIGAND_CHAIN_IDS = "LXYZWVU0123456789" + "".join(sorted(MPNN_CHAIN_IDS - set("LXYZWVU0123456789")))
+
+
+def ligand_chain_id(used) -> str:
+    """The first chain id of LIGAND_CHAIN_IDS that no protein chain of the structure uses; a structure that uses every one is refused."""
+    free = next((c for c in LIGAND_CHAIN_IDS if c not in used), None)
+    if free is None:
+        raise InputError(
+            f"The structure uses every one-character chain id ({len(LIGAND_CHAIN_IDS)} of them), so there is none left to give the "
+            "ligand. Remove chains from the structure or leave the ligand SMILES empty."
+        )
+    return free
+
+
 def build_template(pdb_path, design_chain, ligand_smiles, template_path, msa_dir, aligned):
     """Write the AF3-shaped template the Protenix environment reads, and return the design chain's index.
 
@@ -310,9 +326,7 @@ def build_template(pdb_path, design_chain, ligand_smiles, template_path, msa_dir
 
     if ligand_smiles:
         # The environment raises at startup when a target SMILES is set and the template has no ligand entry.
-        used = set(chains)
-        lig_id = next(c for c in "LXYZWVU0123456789" if c not in used)
-        sequences.append({"ligand": {"id": [lig_id], "smiles": ligand_smiles}})
+        sequences.append({"ligand": {"id": [ligand_chain_id(chains)], "smiles": ligand_smiles}})
 
     os.makedirs(os.path.dirname(template_path), exist_ok=True)
     with open(template_path, "w") as f:
