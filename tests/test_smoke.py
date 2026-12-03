@@ -297,6 +297,12 @@ def test_training_reports_per_step_reward_and_registers_the_final_policy(stubbed
     start = torch.load(job.MPNN_WEIGHTS, map_location="cpu", weights_only=False)["model_state_dict"]
     end = torch.load(chosen / "mpnn_final.pt", map_location="cpu", weights_only=False)["model_state_dict"]
     assert any(not torch.equal(start[k], end[k]) for k in start)
+    # cleanup_predictions (on by default) leaves no per-variant fold directory of any step on the output volume, input or prediction,
+    # while the best variant's structure of every step was copied out before its directory went
+    for folder in ("af3_inputs", "af3_predictions"):
+        assert [p.name for p in (run_dir / folder).iterdir()] == [], folder
+    best = sorted(run_dir.glob("step*_best_var*"))
+    assert len(best) == 4 and all(next(d.glob("bound_target.cif")).read_text().startswith("step_") for d in best)
 
 
 def test_a_run_whose_every_fold_fails_fails_loudly_and_registers_nothing(stubbed, monkeypatch):

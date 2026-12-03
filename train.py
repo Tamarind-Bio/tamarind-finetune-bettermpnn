@@ -120,16 +120,35 @@ def set_seed(seed: int) -> None:
     os.environ["PYTHONHASHSEED"] = str(seed)
 
 
+def discard_fold_outputs(env, step: int, variants: int) -> None:
+    """Delete one step's per-variant fold directories: the Protenix input (`af3_inputs/step_<s>_variant_<i>`) and prediction
+    (`af3_predictions/step_<s>_variant_<i>`) of every variant.
+
+    The vendored trainer honours `cleanup_predictions` (true by default: "delete prediction files after extracting results") for the
+    decoy folds only, so a run leaves every target fold on disk: a full data JSON per sample (about 10 MB for a 410-token complex, by
+    the size of one token-pair matrix) times Protenix's default five samples times 8 variants times 40 steps, against the 20 GiB output
+    volume. Called after the step, by when the trainer has copied the best variant's structure into `step<N>_best_var<i>` and read every
+    score it needs; nothing later reads these directories (they are not registered).
+    """
+    for i in range(variants):
+        for root in (getattr(env, "prediction_dir", None), getattr(env, "input_dir", None)):
+            if root:
+                shutil.rmtree(os.path.join(root, f"step_{step}_variant_{i}"), ignore_errors=True)
+
+
 def _tracked_trainer():
     """Trainer subclass that reports each step. Built lazily: it subclasses a class that imports torch."""
     from bettermpnn.rl.trainer import Trainer
 
     class TrackedTrainer(Trainer):
-        """The vendored trainer with one hook: after each step's sample -> score -> update, log what the step returned."""
+        """The vendored trainer with two hooks after each step's sample -> score -> update: log what the step returned, and delete
+        the step's fold directories (`discard_fold_outputs`) when `cleanup_predictions` is on."""
 
         def _train_step(self, step: int) -> dict:
             started = time.time()
             result = super()._train_step(step)
+            if self.config.cleanup_predictions:
+                discard_fold_outputs(self.env, step, self.config.variants)
             skipped = {"step", "updated"}
             metrics = {f"train/{key}": value for key, value in result.items() if key not in skipped}
             metrics["train/updated"] = 1.0 if result.get("updated") else 0.0

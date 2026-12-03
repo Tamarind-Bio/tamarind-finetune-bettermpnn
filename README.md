@@ -96,6 +96,11 @@ plots, the best structures of each step and `mpnn_step_N.pt` every 10 steps into
   (ProteinMPNN never reads it). A residue number the parser cannot read is refused instead of crashing mid-run.
 - **Large predictor requests are chunked** (above): the built-in sampled `numSequences` in one batch whatever the scaffold size, which
   cannot fit a T4 for a large request; requests that fit are unchanged.
+- **Fold outputs are deleted after each step.** The vendored trainer honours `cleanup_predictions` (on by default) for the decoy folds only, so
+  the built-in left every target fold's Protenix input and prediction on disk. Here each step's `af3_inputs/step_<s>_variant_<i>` and
+  `af3_predictions/step_<s>_variant_<i>` are removed once the step has been scored and its best variant's structure copied into
+  `step<N>_best_var<i>/bound_target.cif` (a full-data JSON per sample is about 10 MB for a 410-token complex, times five samples, 320 folds).
+  What is kept: the best structure of each step, `metrics`/`training_results.json`, `mpnn_step_N.pt`.
 - **Per-step reporting:** `tm.log` from a one-method subclass of the vendored trainer (`_train_step`); the training loop is unmodified.
 - **Target alignments** come from the platform's `usesMsa` staging (`/app/inputs/msas/<n>.a3m`) and a `targetSequence` input, not from
   a field the website stamps from the uploaded structure.
@@ -108,9 +113,12 @@ plots, the best structures of each step and `mpnn_step_N.pt` every 10 steps into
 ## Inherited behaviour worth knowing
 
 The Protenix reward environment (`bettermpnn/environment/`) is the built-in tool's, vendored byte for byte (blob hashes equal to the
-image repository's at `941fd96b49`); the port does not change what it rewards. Two properties follow. The PAE term is the mean over every
+image repository's at `941fd96b49`); the port does not change what it rewards. Three properties follow. The PAE term is the mean over every
 design-to-other-chain token pair (Protenix writes no per-chain-pair minimum, so the AF3 environment's reduction does not apply), so a
-longer partner weighs more than a shorter one. And a Protenix run that exits 0 without writing a prediction is only discovered when its
+longer partner weighs more than a shorter one. The Protenix command line does not set `--sample_diffusion.N_sample`, so each fold draws Protenix's
+default of five diffusion samples per seed (`configs/configs_base.py:182` at v2.0.0) and the reward reads the best-ranked of them (`_find_summary_file`);
+the built-in's command is the same file (what the private "-patched" Protenix image sets as its default is not known here), and the form's 85 s per fold is its figure.
+And a Protenix run that exits 0 without writing a prediction is only discovered when its
 summary is parsed: that variant is dropped with a logged warning, a step in which fewer than two variants score skips its update, the run
 goes on through every step, and it ends with an error only if no step applied an update (nothing is registered then).
 
