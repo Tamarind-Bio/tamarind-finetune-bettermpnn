@@ -1,0 +1,17 @@
+{
+  "displayName": "BetterMPNN RL Sequence Optimization (finetuning)",
+  "description": "Finetune ProteinMPNN with GRPO against a Protenix co-folding reward for one scaffold complex and one designed chain, with live reward curves, and sample sequences from the trained policy. The trained model is specific to the scaffold it was trained on.",
+  "gpuType": "L40S",
+  "memory": "24Gi",
+  "cpu": 3,
+  "inputs": [
+    {"name": "inputFile", "type": "pdb", "extension": ["pdb"], "required": true, "displayName": "Scaffold Structure",
+     "descr": "The complex to optimise against: the designed chain and its target (and ligand, if any), as a PDB file. At most 400 residues; a gap in a chain's residue numbering counts as residues."},
+    {"name": "chain", "type": "text", "default": "A", "required": true, "displayName": "Designed Chain",
+     "descr": "The chain ID of the chain to redesign. It must be a protein chain in the structure."},
+    {"name": "ligandSmiles", "type": "smiles", "required": false, "displayName": "Ligand SMILES",
+     "descr": "Optional: a small molecule the designed chain should bind, added to every co-fold."},
+    {"name": "targetSequence", "type": "sequence", "required": false, "usesMsa": true, "displayName": "Target Sequence(s)",
+     "descr": "Optional but recommended: the sequence of every target chain (everything except the designed chain), colon-separated, as they appear in the structure. Tamarind aligns them and the co-fold uses the alignments. Without it the target is folded from a single sequence and the reward is unreliable in absolute terms."}
+  ]
+}
