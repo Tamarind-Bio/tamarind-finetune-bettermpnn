@@ -2,7 +2,8 @@
 
 It scores a sequence by the fraction of helix-favouring residues, deterministically, so the real GRPO loop (ProteinMPNN sampling,
 log-probabilities, advantages, the Adam update, the vendored trainer, the tracking hook) runs end to end without a structure
-predictor. Setting STUB_FAIL=1 makes every variant fail the way the real environment reports a failed fold (metrics["error"]).
+predictor. Setting STUB_FAIL=1 makes every variant fail the way the real environment reports a failed fold (metrics["error"]); STUB_EQUAL=1
+makes every variant score the same.
 """
 
 import os
@@ -28,6 +29,8 @@ class StubEnvironment(Environment):
         if os.environ.get("STUB_FAIL") == "1":
             return EvalResult(score=0.0, metrics={"error": "prediction_failed"})
         helix = sum(c in HELIX_FORMERS for c in sequence) / max(len(sequence), 1)
+        if os.environ.get("STUB_EQUAL") == "1":
+            helix = 0.5  # every variant scores alike: the advantages are zero
         job = f"step_{step}_variant_{variant}"
         for root, name in ((self.input_dir, "input.json"), (self.prediction_dir, "model.cif")):
             os.makedirs(os.path.join(root, job), exist_ok=True)

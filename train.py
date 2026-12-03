@@ -120,6 +120,13 @@ def set_seed(seed: int) -> None:
     os.environ["PYTHONHASHSEED"] = str(seed)
 
 
+def _policy_vector(mpnn):
+    """A copy of every ProteinMPNN parameter as one vector, to tell whether a step changed the policy."""
+    import torch
+
+    return torch.cat([p.detach().flatten().clone() for p in mpnn.model.parameters()])
+
+
 def discard_fold_outputs(env, step: int, variants: int) -> None:
     """Delete one step's per-variant fold directories: the Protenix input (`af3_inputs/step_<s>_variant_<i>`) and prediction
     (`af3_predictions/step_<s>_variant_<i>`) of every variant.
@@ -138,6 +145,8 @@ def discard_fold_outputs(env, step: int, variants: int) -> None:
 
 def _tracked_trainer():
     """Trainer subclass that reports each step. Built lazily: it subclasses a class that imports torch."""
+    import torch
+
     from bettermpnn.rl.trainer import Trainer
 
     class TrackedTrainer(Trainer):
@@ -146,12 +155,17 @@ def _tracked_trainer():
 
         def _train_step(self, step: int) -> dict:
             started = time.time()
+            before = _policy_vector(self.mpnn)
             result = super()._train_step(step)
+            # `updated` only says an optimizer step ran. With every variant scored alike the advantages are all zero, and while the
+            # policy still equals the reference the KL term is zero too: the gradient is exactly zero and Adam changes nothing.
+            result["policy_moved"] = not torch.equal(before, _policy_vector(self.mpnn))
             if self.config.cleanup_predictions:
                 discard_fold_outputs(self.env, step, self.config.variants)
-            skipped = {"step", "updated"}
+            skipped = {"step", "updated", "policy_moved"}
             metrics = {f"train/{key}": value for key, value in result.items() if key not in skipped}
             metrics["train/updated"] = 1.0 if result.get("updated") else 0.0
+            metrics["train/policy_moved"] = 1.0 if result["policy_moved"] else 0.0
             metrics["train/step_seconds"] = time.time() - started
             # step is 1-based, as the trainer's own log lines and training_results.json number it
             tm_track.log(metrics, step=int(result["step"]))
@@ -194,6 +208,14 @@ def run_grpo(config_path: str, sidecar: dict) -> list:
     env.validate_design_chain(config.chain)
 
     results = _tracked_trainer()(mpnn, env, config).train()  # raises when no GRPO update was applied (kept from the built-in)
+    if not any(r.get("policy_moved") for r in results):
+        # The built-in's guard stops at "no update applied". A step whose variants all scored alike applies one that changes nothing, and
+        # a run of those ships the starting weights as the trained policy, with train/updates counting every step.
+        raise RuntimeError(
+            f"GRPO changed the policy in 0 of {len(results)} step(s): every step's scored variants had the same reward, so the group-relative "
+            "advantages were zero and the policy still holds its starting weights. No checkpoint was written. Raise the sampling "
+            "temperature so the sampled designs differ, or check the per-step rewards for a score that is stuck (for example at 0)."
+        )
     _register(results, config.output_dir, sidecar)
     return results
 

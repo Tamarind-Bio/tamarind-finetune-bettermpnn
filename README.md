@@ -96,6 +96,11 @@ plots, the best structures of each step and `mpnn_step_N.pt` every 10 steps into
   (ProteinMPNN never reads it). A residue number the parser cannot read is refused instead of crashing mid-run.
 - **Large predictor requests are chunked** (above): the built-in sampled `numSequences` in one batch whatever the scaffold size, which
   cannot fit a T4 for a large request; requests that fit are unchanged.
+- **A run that never changes the policy fails.** The built-in's trainer fails a run in which no GRPO update was applied, but counts a step
+  as updated whenever the optimizer ran. When every scored variant of a step has the same reward (a stuck score, or a temperature so low
+  that the eight designs are identical) the advantages are zero and, while the policy equals the reference, so is the KL term: the step
+  changes no weight, and a run of such steps registered the starting weights as the trained policy. Each step now logs `train/policy_moved`
+  (1 when any weight changed), and a run in which none did fails with a message and registers nothing.
 - **Selenocysteine and pyrrolysine in a target chain are refused.** The built-in turned them into `U` and `O` and sent them to Protenix,
   whose input parser has no letter for either (it looks the 20 standard letters and `X` up directly), so every fold of that job failed
   and the job ran every step before reporting zero updates. Here the job is refused up front, naming the chain and the residue; replace

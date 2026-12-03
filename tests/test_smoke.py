@@ -327,7 +327,7 @@ def test_training_reports_per_step_reward_and_registers_the_final_policy(stubbed
     for key in ("train/mean_reward", "train/max_reward", "train/min_reward", "train/loss", "train/kl", "train/policy_loss",
                 "train/n_failed", "train/iptm", "train/ptm", "train/mean_pae", "train/updated"):
         assert key in curve[0], key
-    assert all(r["train/updated"] == 1.0 for r in curve)
+    assert all(r["train/updated"] == 1.0 and r["train/policy_moved"] == 1.0 for r in curve)  # and each update moved the weights
     # the registered checkpoint: the last step's metrics, the final policy, and the sidecar the predictor and a human read
     chosen = _registered(run_dir)
     assert {p.name for p in chosen.iterdir()} >= {"mpnn_final.pt", "tamarind_sidecar.json", "training_results.json"}
@@ -358,6 +358,20 @@ def test_a_run_whose_every_fold_fails_fails_loudly_and_registers_nothing(stubbed
     with pytest.raises(RuntimeError, match="0 updates"):
         train.main()
     assert not (stubbed["run_dir"] / "checkpoints.jsonl").exists()
+
+
+def test_a_run_whose_every_step_scores_its_variants_alike_changes_nothing_and_fails_loudly(stubbed, monkeypatch):
+    """Equal rewards give zero advantages, and while the policy equals the reference the KL gradient is zero too: the optimizer step the
+    trainer counts as an update changes no weight. The built-in's own guard (no update applied) does not see it, so the starting
+    weights would be registered as the trained policy with train/updates equal to the step count."""
+    monkeypatch.setenv("STUB_EQUAL", "1")
+    monkeypatch.setenv("steps", "2")
+    with pytest.raises(RuntimeError, match="changed the policy in 0 of 2 step"):
+        train.main()
+    assert not (stubbed["run_dir"] / "checkpoints.jsonl").exists()  # nothing registered
+    rows = [json.loads(line) for line in (stubbed["run_dir"] / "metrics.jsonl").read_text().splitlines()]
+    steps = [r for r in rows if "train/updated" in r]
+    assert [(r["train/updated"], r["train/policy_moved"]) for r in steps] == [(1.0, 0.0), (1.0, 0.0)]  # an update ran; no weight moved
 
 
 def test_the_sidecar_reports_the_length_of_the_sequences_proteinmpnn_designs(stubbed, monkeypatch, tmp_path):
