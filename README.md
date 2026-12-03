@@ -105,6 +105,15 @@ plots, the best structures of each step and `mpnn_step_N.pt` every 10 steps into
 - The non-Premium cap of 11 steps does not exist for a custom tool. `bettermpnn.cli` and its AlphaFold 3 sampling mode are not carried
   over (only training and `generate`); `generate` is vendored from an open, unmerged PR of the image repository (see Upstream).
 
+## Inherited behaviour worth knowing
+
+The Protenix reward environment (`bettermpnn/environment/`) is the built-in tool's, vendored byte for byte (blob hashes equal to the
+image repository's at `941fd96b49`); the port does not change what it rewards. Two properties follow. The PAE term is the mean over every
+design-to-other-chain token pair (Protenix writes no per-chain-pair minimum, so the AF3 environment's reduction does not apply), so a
+longer partner weighs more than a shorter one. And a Protenix run that exits 0 without writing a prediction is only discovered when its
+summary is parsed: that variant is dropped with a logged warning, a step in which fewer than two variants score skips its update, the run
+goes on through every step, and it ends with an error only if no step applied an update (nothing is registered then).
+
 ## Not built or run (what is BLOCKED-ON, with evidence)
 
 Nothing here was run against Protenix, on a GPU, or in Docker. What was run: the vendored GRPO loop and the predictor on CPU with the
