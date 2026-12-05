@@ -93,6 +93,9 @@ def main():
         "weights_file": CHECKPOINT_FILE,
         "note": "mpnn_final.pt is the policy after the last GRPO update; it is only meaningful for the scaffold it was trained on.",
     }
+    # The weights GRPO starts from and updates (Dockerfile: dauparas/ProteinMPNN vanilla_model_weights/v_48_020.pt).
+    # Protenix is the reward model only: it is never trained.
+    tm.base_model("ProteinMPNN v_48_020")
     run_grpo(config_path, sidecar)
 
 

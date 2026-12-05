@@ -169,11 +169,11 @@ is ported from Tamarind's `tamarind-utils` at commit `902329d6f` (`run_scripts/r
 ```bash
 # contract and input tests only (what CI runs)
 uv run --python 3.12 --with pytest --with pyyaml \
-  --with https://github.com/Tamarind-Bio/tamarind-cli/archive/23aa8b33d5e0af24c53518a4eb9739329696eecf.tar.gz \
+  --with https://github.com/Tamarind-Bio/tamarind-cli/archive/c8aca7ebf7a488032334caa7f3eb719caeb75183.tar.gz \
   pytest tests -q
 # the GRPO loop and the predictor with the stub reward (downloads ProteinMPNN's 6.7 MB weights once, checks the sha256)
 uv run --python 3.12 --with pytest --with torch --with numpy --with pyyaml --with matplotlib --with biotite \
-  --with https://github.com/Tamarind-Bio/tamarind-cli/archive/23aa8b33d5e0af24c53518a4eb9739329696eecf.tar.gz \
+  --with https://github.com/Tamarind-Bio/tamarind-cli/archive/c8aca7ebf7a488032334caa7f3eb719caeb75183.tar.gz \
   pytest tests -q
 ```
 
